@@ -1,0 +1,111 @@
+---
+title: "Univariate0622"
+author: "Yueqi Feng"
+output:
+  html_document:
+    theme: readable
+    toc: yes
+    toc_depth: 3
+    toc_float: true
+editor_options:
+  chunk_output_type: inline
+---
+
+# Remove days_MOI_to_OR == -99 (patients that did not have surgery)
+
+```{r message=FALSE, warning=FALSE}
+library(tidyverse)
+library(kableExtra)
+
+# load the data
+dataimput <- read.csv("dataimput.csv")
+#dim(dataimput) ## 282  18
+
+# remove "asia_improve_two_grades", "icu_admit_0no_1yes"
+dataimput <- dataimput[!(colnames(dataimput) %in% c("asia_improve_two_grades", "icu_admit_0no_1yes"))]
+
+# remove days_MOI_to_OR == -99
+dataimput = dataimput %>% filter(days_MOI_to_OR != -99)
+# dim(dataimput) ## 128  18
+
+# change levels in mechanism_of_injury 
+dataimput = 
+dataimput %>% mutate(mechanism_of_injury = ifelse(mechanism_of_injury == "MVA+Motorcycle", "MVA+Motorcycle", "other") %>% as.factor() %>% relevel(ref = "other"))
+
+
+dataimput$asia_improve = ifelse(dataimput$asia_improve == 1, "yes", "no") %>% as.factor() %>% relevel(ref = "no")
+dataimput$private_insurance_0no_1yes = ifelse(dataimput$private_insurance_0no_1yes == 1, "private", "public") %>% as.factor() %>% relevel(ref = "public")
+dataimput$male = ifelse(dataimput$male == 1, "male", "female") %>% as.factor() %>% relevel(ref = "female")
+dataimput$outside_hospital = ifelse(dataimput$outside_hospital == 1, "yes", "no") %>% as.factor() %>% relevel(ref = "no")
+dataimput$level_category = as.factor(dataimput$level_category) %>% relevel(ref = "cervico")
+dataimput$ASIA_admission = as.factor(dataimput$ASIA_admission) %>% relevel(ref = "other")
+dataimput$xray_binary = ifelse(dataimput$xray_binary == 1, "yes", "no") %>% as.factor() %>% relevel(ref = "no")
+dataimput$ct_binary = ifelse(dataimput$ct_binary == 1, "yes", "no") %>% as.factor() %>% relevel(ref = "no")
+dataimput$mri_binary = ifelse(dataimput$mri_binary == 1, "yes", "no") %>% as.factor() %>% relevel(ref = "no")
+dataimput$bp_monitored_0no_1yes = ifelse(dataimput$bp_monitored_0no_1yes == 1, "yes", "no") %>% as.factor() %>% relevel(ref = "no")
+dataimput$alive0_dead1 = ifelse(dataimput$alive0_dead1 == 1, "dead", "alive") %>% as.factor() %>% relevel(ref = "alive")
+
+# Since all patients had surgery....
+dataimput$surgery_binary = ifelse(dataimput$surgery_binary == 1, "yes", "no") %>% as.factor()
+
+str(dataimput)
+head(dataimput)
+```
+
+```{r}
+# dat- for outcome: surgery and mortality; dat - asia
+# remove variables: "asia_improve"
+dat <- dataimput[!(colnames(dataimput) %in% c("asia_improve"))] 
+
+# dat1 - ASIA
+dat1 <- dataimput %>% filter(!is.na(asia_improve)) ## remove na
+
+# check missing values - no missing values
+# lapply(dat, function(i){sum(is.na(i))})
+# lapply(dat1, function(i){sum(is.na(i))})
+```
+
+# Univariate analysis
+
+## Surgery - CANNOT build univariate model (only have one level)
+
+## ASIA improve
+
+**Significant variables**:  
+mechanism_of_injury  
+ASIA_admission  
+
+```{r message=FALSE, warning=FALSE}
+univ <- function(var){
+  form = formula(paste0("asia_improve ~ ", var))
+  logit = glm(form, data = dat1, family = "binomial")
+  OR = data.frame(round(exp(cbind(OR = coef(logit), confint(logit))), 3))[-1,] 
+  colnames(OR) = c("Odds.Ratio", "confint.lower", "confint.upper")
+  return(OR)
+}
+
+varlist <- colnames(dat1)[!(colnames(dat1) %in% c("asia_improve", "surgery_binary", "alive0_dead1"))]
+do.call(rbind.data.frame, lapply(varlist, univ)) %>% kable()
+``` 
+
+
+## Mortality 
+
+**Significant variables**:  
+days_injury_to_moi  
+mri_binary  
+days_MOI_to_OR  
+
+```{r message=FALSE, warning=FALSE}
+univ <- function(var){
+  form = formula(paste0("alive0_dead1 ~ ", var))
+  logit = glm(form, data = dat, family = "binomial")
+  OR = data.frame(round(exp(cbind(OR = coef(logit), confint(logit))), 3))[-1,] 
+  colnames(OR) = c("Odds.Ratio", "confint.lower", "confint.upper")
+  return(OR)
+}
+
+# Should also remove "surgery_binary" (only have one level)
+varlist <- colnames(dat)[!(colnames(dat) %in% c("alive0_dead1", "private_insurance_0no_1yes", "surgery_binary"))]
+do.call(rbind.data.frame, lapply(varlist, univ)) %>% kable()
+``` 

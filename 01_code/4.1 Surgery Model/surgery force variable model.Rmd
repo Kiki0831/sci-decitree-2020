@@ -1,0 +1,240 @@
+---
+title: "decision tree surgery"
+author: "Xinrui Chen"
+output: 
+  html_document:
+    theme: readable
+    toc_float: true
+    toc: yes
+    toc_depth: 5
+    code_folding: hide
+editor_options: 
+  chunk_output_type: inline
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(cache=TRUE, tidy=FALSE,error=FALSE, message=FALSE, warning=FALSE, tidy.opts=list(width.cutoff=60))
+```
+
+```{r}
+library(tidyverse)
+library(class) 
+library(ggplot2) 
+library(dplyr)
+library(readxl)
+library(rpart)
+library(ISLR)
+```
+
+```{r}
+#setwd("C:/Users/xinrui/Desktop/classes/capstone/R decision tree")
+dat<-read.csv("dataimputfinal_e.csv") 
+dat<-dat[,-c(3,4,5,9,10,12,13,15:17)] # only keep 6 predictors as required
+# categorize days_injury_to_moi
+dat_co<-dat
+dat_co$days_injury_to_moi <- cut(dat_co$days_injury_to_moi, 
+                   breaks=c(-Inf,2,Inf), right=T,
+                   labels=c("<=2 days","> 2 days"))
+dat_co[,-2]<-lapply(dat_co[,-2],factor)
+dat_co$age<-as.numeric(dat_co$age)
+head(dat_co)
+```
+
+
+
+Force variables:
+
+age---days_injury_to_moi---level_category---ASIA_admission---mri_binary---private_insurance_0no_1yes1
+
+reference:
+
+http://www.learnbymarketing.com/481/decision-tree-flavors-gini-info-gain/
+
+```{r}
+# the gini index for the whole orginal dataset
+calgini = function(data){   
+  num = nrow(data)   
+  prob = table(data[,ncol(data)])/num   
+  gini = 1   
+  for(i in 1:length(prob))    { 
+    if (prob[i] != 0 )       
+      gini = gini-prob[i]^2   
+  return(as.numeric(gini)) }}
+calgini(dat_co)
+# the gini index for each predictor
+gini_process <-function(classes,splitvar = NULL){
+  #Assumes Splitvar is a logical vector
+  if (is.null(splitvar)){
+    base_prob <-table(classes)/length(classes)
+    return(1-sum(base_prob**2))
+  }
+  base_prob <-table(splitvar)/length(splitvar)
+  crosstab <- table(classes,splitvar)
+  crossprob <- prop.table(crosstab,2)
+  No_Node_Gini <- 1-sum(crossprob[,1]**2)
+  Yes_Node_Gini <- 1-sum(crossprob[,2]**2)
+  return(sum(base_prob * c(No_Node_Gini,Yes_Node_Gini)))
+}
+```
+
+ first node: age continuous
+
+
+```{r}
+# among the overall dataset, calculate which split point has the smallest gini index
+ageindex<-c()
+for (i in (range(dat_co$age)[1]+1):(range(dat_co$age)[2]-1)){
+  ageindex[i-1]<-gini_process(dat_co$surgery_binary,dat_co$age<i+1) 
+}
+
+which.min(ageindex)
+```
+
+age <31, >= 31 first node
+
+```{r}
+# split two dataset cutting age by 31
+agenodedata1<-dat_co[dat_co$age < 31,]
+agenodedata2<-dat_co[dat_co$age >= 31,]
+```
+
+the 2nd node should be days_injury_to_moi, see on which branch (left or right) has smaller gini index, use different dataset for each brance
+
+```{r}
+gini_process(agenodedata1$surgery_binary,agenodedata1$days_injury_to_moi)
+gini_process(agenodedata2$surgery_binary,agenodedata2$days_injury_to_moi)
+```
+
+so days_injury_to_moi is put on the the right branch age>=31
+
+Then consider level_category, 3 choices.
+
+```{r}
+moidata0<-dat_co[dat_co$age >= 31 & dat_co$days_injury_to_moi=="<=2 days",]
+moidata1<-dat_co[dat_co$age >= 31& dat_co$days_injury_to_moi=="> 2 days",]
+gini_process(agenodedata1$surgery_binary,agenodedata1$level_category)
+gini_process(moidata0$surgery_binary,moidata0$level_category)
+gini_process(moidata1$surgery_binary,moidata1$level_category)
+```
+
+put level_category on age < 31
+
+Then consider ASIA_admission, there are 4 choices (right/right branch of level_category/days_injury_to_moi), use subdataset to calculate each gini index
+
+
+```{r}
+leveldatac<-dat_co[dat_co$age < 31 & dat_co$level_category=="cervico",]
+leveldatat<-dat_co[dat_co$age < 31& dat_co$level_category=="thoracic",]
+gini_process(leveldatac$surgery_binary,leveldatac$ASIA_admission)
+gini_process(leveldatat$surgery_binary,leveldatat$ASIA_admission)
+gini_process(moidata0$surgery_binary,moidata0$ASIA_admission)
+gini_process(moidata1$surgery_binary,moidata1$ASIA_admission)
+```
+
+put ASIA_admission on left branch of level_category
+
+mri_binary: 5 choices.
+
+```{r}
+asiadat1<-dat_co[dat_co$age < 31 & dat_co$level_category=="cervico" & dat_co$ASIA_admission=="ABCD",]
+asiadat2<-dat_co[dat_co$age < 31 & dat_co$level_category=="cervico" & dat_co$ASIA_admission=="E",]
+gini_process(leveldatat$surgery_binary,leveldatat$mri_binary)
+gini_process(moidata0$surgery_binary,moidata0$mri_binary)
+gini_process(asiadat1$surgery_binary,asiadat1$mri_binary)
+gini_process(asiadat2$surgery_binary,asiadat2$mri_binary)
+```
+
+put mri_binary on left branch (ABCD) of  AISA_admission
+
+insurance: 5 chocies (only 1 sample in ASIA=E)
+
+```{r}
+mridat0<-dat_co[dat_co$age < 31 & dat_co$level_category=="cervico" & dat_co$ASIA_admission=="ABCD" & dat_co$mri_binary==0,]
+mridat1<-dat_co[dat_co$age < 31 & dat_co$level_category=="cervico" & dat_co$ASIA_admission=="ABCD"& dat_co$mri_binary==1,]
+gini_process(mridat0$surgery_binary,mridat0$private_insurance_0no_1yes1)
+gini_process(mridat1$surgery_binary,mridat1$private_insurance_0no_1yes1)
+gini_process(leveldatat$surgery_binary,leveldatat$private_insurance_0no_1yes1)
+gini_process(moidata0$surgery_binary,moidata0$private_insurance_0no_1yes1)
+gini_process(moidata1$surgery_binary,moidata1$private_insurance_0no_1yes1)
+```
+
+put insurance on right branch of mri_binary (1)
+
+```{r}
+leaf1<-mridat0
+leaf2<-dat_co[dat_co$age < 31 & dat_co$level_category=="cervico" & dat_co$ASIA_admission=="ABCD"& dat_co$mri_binary==1& dat_co$private_insurance_0no_1yes==0,]
+leaf3<-dat_co[dat_co$age < 31 & dat_co$level_category=="cervico" & dat_co$ASIA_admission=="ABCD"& dat_co$mri_binary==1& dat_co$private_insurance_0no_1yes==1,]
+leaf4<-asiadat2
+leaf5<-leveldatat
+leaf6<-moidata0
+leaf7<-moidata1
+```
+
+```{r}
+library(dplyr)
+for (i in 1:7){
+  assign(paste("size", i, sep=""), table(eval(as.symbol(paste("leaf",i, sep="")))$surgery_binary))
+}
+
+result<-data.frame(matrix(ncol=5,nrow=7))
+colnames(result)<-c("no surgery sample","yes surgery sample","sample size sum", "decision","percentage of decision")
+for (i in 1:7){
+  result[i,1]<-eval(as.symbol(paste("size",i, sep="")))[1]
+  result[i,2]<-eval(as.symbol(paste("size",i, sep="")))[2]
+  result[i,3]<-eval(as.symbol(paste("size",i, sep="")))[1]+eval(as.symbol(paste("size",i, sep="")))[2]
+  result[i,4]<-if_else(eval(as.symbol(paste("size",i, sep="")))[1]>eval(as.symbol(paste("size",i, sep="")))[2],"no","yes")
+  result[i,5]<-if_else(eval(as.symbol(paste("size",i, sep="")))[1]>eval(as.symbol(paste("size",i, sep="")))[2],result[i,1]/result[i,3],result[i,2]/result[i,3])
+}
+result
+```
+
+```{r}
+leaf1$predict<-1
+leaf2$predict<-0
+leaf3$predict<-0
+leaf4$predict<-0
+leaf5$predict<-1
+leaf6$predict<-0
+leaf7$predict<-0
+matrix<-rbind(leaf1,leaf2,leaf3,leaf4,leaf5,leaf6,leaf7)
+library(ModelMetrics)
+conf_matrix<-table(matrix$predict,matrix$surgery_binary)
+library(caret)
+sensitivity(conf_matrix)
+```
+
+```{r}
+specificity(conf_matrix)
+```
+
+```{r}
+accuracy<-1-mean(matrix$predict != matrix$surgery_binary)
+accuracy
+```
+
+calculate sample size and percentage
+
+```{r}
+table(mridat1$surgery_binary)
+```
+
+```{r}
+table(asiadat1$surgery_binary)
+```
+
+```{r}
+table(leveldatac$surgery_binary)
+```
+
+```{r}
+table(agenodedata1$surgery_binary)
+```
+
+```{r}
+table(agenodedata2$surgery_binary)
+```
+
+
+
+
+

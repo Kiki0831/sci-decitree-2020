@@ -1,0 +1,486 @@
+---
+title: "Imputation"
+author: "Yueqi FENG"
+date: "24/08/25"
+output: 
+---
+
+```{r setup, include=FALSE}
+# 全局设置 / Global setup
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = FALSE)
+options(stringsAsFactors = FALSE)
+```
+
+## 0) 安装并加载依赖 / Install & load dependencies
+```{r pck, include=FALSE}
+library(tidyverse)  # 数据清洗与可视化 / wrangling & viz
+library(readxl)     # 读 Excel / read Excel
+library(mice)       # 多重插补 / multiple imputation
+library(ggplot2)    # 画图 / plotting
+```
+
+## 1) 读取数据 / Read data
+```{r read}
+data_path <- "clean_data_for_imputation.xlsx"
+stopifnot(file.exists(data_path))
+df <- readxl::read_excel(data_path)
+glimpse(df)
+```
+
+## 2) 缺失值模式（自实现可视化）/ Missingness pattern (custom visuals)
+```{r miss-utils}
+# 计算各列缺失比例 / Missing rate per column
+missing_rate_tbl <- function(.df) {
+  tibble(
+    variable    = names(.df),
+    missing_n   = sapply(.df, function(x) sum(is.na(x))),
+    missing_pct = round(100 * sapply(.df, function(x) mean(is.na(x))), 2)
+  ) %>% arrange(desc(missing_pct))
+}
+
+# 更稳的缺失热图 / Robust missingness heatmap
+miss_heatmap2 <- function(df, sample_n = 200) {
+  df2 <- tibble::as_tibble(df)
+  n <- nrow(df2)
+  # 采样：n<=sample_n 时使用全部行；否则从 1..n 中抽样
+  take <- if (!is.null(sample_n) && n > sample_n) {
+    sample.int(n, sample_n)
+  } else {
+    seq_len(n)
+  }
+  df2 <- df2[take, , drop = FALSE]
+
+  # 展开成长表：每个单元是否缺失（0/1）
+  df_long <- df2 %>%
+    tibble::rowid_to_column(".row") %>%                           # 行号
+    dplyr::mutate(dplyr::across(everything(),
+                                function(x) as.integer(is.na(x)))) %>%
+    tidyr::pivot_longer(-.row, names_to = "variable", values_to = "is_na",
+                        values_transform = list(is_na = as.integer))
+
+  # 诊断信息：如果采样恰好没有缺失，提醒一下
+  if (sum(df_long$is_na, na.rm = TRUE) == 0) {
+    message("⚠️ 采样的行里恰好没有缺失值；你可以将 sample_n 调大或设为 NULL 以使用全部行。")
+  }
+
+  ggplot(df_long, aes(x = variable, y = .row, fill = factor(is_na, levels = c(0, 1)))) +
+    geom_tile() +
+    scale_fill_manual(values = c("#d9d9d9", "#e74c3c"),
+                      labels = c("非缺失 / present", "缺失 / missing"),
+                      name = "") +
+    scale_y_reverse() +  # 从上到下显示
+    labs(title = "缺失值热图（行采样）/ Missingness heatmap (row sample)",
+         x = "变量 / variable", y = "样本行 / sampled rows") +
+    theme_minimal(base_size = 11) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+}
+```
+
+```{r miss-plots,fig.width=7,fig.height=4}
+# 各变量缺失比例 / Missing % per variable
+mr <- missing_rate_tbl(df)
+mr
+
+ggplot(mr, aes(x = reorder(variable, -missing_pct), y = missing_pct)) +
+  geom_col() +
+  geom_text(aes(label = paste0(missing_pct, "%")), vjust = -0.2, size = 3) +
+  labs(title = "Missing percentage by variable",
+       x = "variable", y = "%") +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# 缺失热图 / Heatmap
+# miss_heatmap2(df, sample_n = min(300, nrow(df)))  # 或 miss_heatmap2(df, sample_n = NULL) ## the number of variables is small (19)
+```
+
+It is not necessary to impute every missing value indiscriminately ⚠️
+**Structural missingness (Structural NA)**:
+For example, days_MOI_to_OR has many missing values simply because patients who did not undergo surgery do not have this measure by definition. Such missingness should not be “filled in” artificially. A better strategy is to keep the NA values, add a missingness indicator (flag), or restrict the analysis to the subgroup of patients who had surgery.
+
+**Minimal missingness (< ~5%)**:
+When the proportion of missing data is very small, the impact on modeling is negligible. These values can either be left as NA or imputed using simple approaches such as **the median (for continuous variables) or the mode (for categorical variables)**.
+
+**Moderate missingness (5–20%)**:
+In this range, more sophisticated methods such as multiple imputation (MICE) are recommended to reduce bias and preserve variability.
+
+**High missingness (≥40–50%)**:
+Variables with substantial missingness should not be treated as primary predictors. They are better handled by adding a missingness indicator and interpreted with caution, rather than aggressive imputation.
+
+In this dataset:
+days_MOI_to_OR has ~55% missing values → treat as structural missingness: do not impute, but add a missingness flag (or analyze only within the surgery subgroup).
+Most other variables have <5% missing values (level_category 4.6%, age 0.35%, icu_admit_0no_1yes 0.35%, etc.) → these can either be left as is or imputed with simple median/mode methods; if building predictive models, MICE can be applied to improve robustness.
+
+## 3) 插补函数 / Imputation functions
+```{r inpute-funs}
+# 对单个数值变量执行多种插补 / Impute one numeric variable by multiple methods
+impute_variable <- function(df, var) {
+  stopifnot(var %in% names(df))
+  if (!is.numeric(df[[var]])) {
+    stop(paste0("变量 ", var, " 不是数值型；仅演示数值变量插补。\n",
+                "Variable ", var, " is not numeric; demo expects numeric vars."))
+  }
+
+  # 缺失比例 / Missing rate
+  mr <- mean(is.na(df[[var]]))
+  message("变量 ", var, " 缺失比例 Missing rate: ", round(100 * mr, 2), "%")
+
+  # 1) 均值 / Mean
+  df[[paste0(var, "_mean")]] <- ifelse(is.na(df[[var]]),
+                                       mean(df[[var]], na.rm = TRUE),
+                                       df[[var]])
+  # 2) 中位数 / Median
+  df[[paste0(var, "_median")]] <- ifelse(is.na(df[[var]]),
+                                         stats::median(df[[var]], na.rm = TRUE),
+                                         df[[var]])
+
+  # 3) MICE (PMM) — 用“该变量 + 全部数值预测变量”
+  #    若预测变量不足 -> 回退为 hot-deck 抽样，避免 mice 报错
+  # Build an imputation frame with the target var + other numeric predictors
+  num_cols <- names(df)[sapply(df, is.numeric)]
+  pred_cols <- unique(c(var, setdiff(num_cols, var)))
+  tmp <- df[, pred_cols, drop = FALSE]
+
+  # 条件：至少两列数值 + 有足够观测 / Need >=2 numeric cols and enough non-missing rows
+  enough_cols <- ncol(tmp) >= 2
+  enough_obs  <- sum(!is.na(df[[var]])) >= 5
+
+  if (enough_cols && enough_obs) {
+    set.seed(123)
+    mice_fit <- mice::mice(tmp, m = 5, maxit = 5, method = "pmm",
+                           seed = 123, printFlag = FALSE)
+    # 取第一套完成数据 / take one completed dataset
+    comp <- mice::complete(mice_fit)
+    df[[paste0(var, "_mice")]] <- comp[[var]]
+  } else {
+    # 回退：从观测到的分布中等概率抽样填补（hot-deck）
+    obs <- stats::na.omit(df[[var]])
+    fill <- if (length(obs) > 0) sample(obs, sum(is.na(df[[var]])), replace = TRUE) else NA_real_
+    out <- df[[var]]
+    out[is.na(out)] <- fill
+    df[[paste0(var, "_mice")]] <- out
+    message("⚠️ 变量 ", var, " 可用预测信息不足，MICE 回退为 hot-deck 抽样。")
+  }
+
+  df
+}
+```
+
+
+## 4) 选择变量、执行插补 / Choose variables & impute
+```{r helpers, include=FALSE}
+# =========== Utilities / 小工具 ===========
+missing_rate_tbl <- function(.df) {
+  tibble::tibble(
+    variable    = names(.df),
+    missing_n   = sapply(.df, function(x) sum(is.na(x))),
+    missing_pct = round(100 * sapply(.df, function(x) mean(is.na(x))), 2)
+  ) |> dplyr::arrange(dplyr::desc(missing_pct))
+}
+is_binary01 <- function(x) is.numeric(x) && all(na.omit(x) %in% c(0,1))
+mode_simple <- function(x) {
+  tab <- sort(table(x), decreasing = TRUE)
+  as.numeric(names(tab)[1])
+}
+
+# =========== Continuous imputation / 连续变量插补（均值/中位数/MICE） ===========
+impute_variable <- function(df, var) {
+  stopifnot(var %in% names(df))
+  if (!is.numeric(df[[var]])) {
+    stop(paste0("Variable ", var, " is not numeric; impute_variable() expects numeric."))
+  }
+
+  # 1) mean & median columns
+  df[[paste0(var, "_mean")]]   <- ifelse(is.na(df[[var]]),
+                                         mean(df[[var]], na.rm = TRUE),
+                                         df[[var]])
+  df[[paste0(var, "_median")]] <- ifelse(is.na(df[[var]]),
+                                         stats::median(df[[var]], na.rm = TRUE),
+                                         df[[var]])
+
+  # 2) MICE PMM with numeric predictors
+  num_cols  <- names(df)[sapply(df, is.numeric)]
+  pred_cols <- unique(c(var, setdiff(num_cols, var)))
+  tmp <- df[, pred_cols, drop = FALSE]
+
+  enough_cols <- ncol(tmp) >= 2
+  enough_obs  <- sum(!is.na(df[[var]])) >= 5
+
+  if (enough_cols && enough_obs && requireNamespace("mice", quietly = TRUE)) {
+    set.seed(123)
+    fit <- mice::mice(tmp, m = 5, maxit = 5, method = "pmm",
+                      seed = 123, printFlag = FALSE)
+    comp <- mice::complete(fit)
+    df[[paste0(var, "_mice")]] <- comp[[var]]
+  } else {
+    # fallback: keep median only（已生成 _median）
+    message("ℹ ", var, ": not enough info for MICE; kept _median only.")
+  }
+  df
+}
+
+# Batch imputation for multiple numeric vars / 批量对多个连续变量插补
+impute_vars <- function(df, vars) {
+  out <- df
+  for (v in vars) out <- impute_variable(out, v)
+  out
+}
+
+# =========== Binary imputation / 二分类变量插补（MICE-logreg → mode） ===========
+impute_binary <- function(df, var) {
+  stopifnot(var %in% names(df))
+  x <- df[[var]]
+
+  # coerce to 0/1 factor for logreg
+  if (is_binary01(x)) {
+    fac <- factor(x, levels = c(0,1), labels = c("No","Yes"))
+  } else {
+    xx <- as.character(x)
+    if (all(na.omit(xx) %in% c("0","1"))) {
+      fac <- factor(as.integer(xx), levels = c(0,1), labels = c("No","Yes"))
+    } else {
+      stop(paste0(var, " is not binary 0/1 or two-level factor."))
+    }
+  }
+
+  num_cols  <- names(df)[sapply(df, is.numeric)]
+  pred_cols <- unique(c(var, setdiff(num_cols, var)))
+  tmp <- df[, pred_cols, drop = FALSE]; tmp[[var]] <- fac
+
+  enough_cols <- ncol(tmp) >= 2
+  enough_obs  <- sum(!is.na(fac)) >= 5
+
+  if (enough_cols && enough_obs && requireNamespace("mice", quietly = TRUE)) {
+    meth <- mice::make.method(tmp); meth[names(meth) != var] <- ""; meth[var] <- "logreg"
+    set.seed(123)
+    fit  <- mice::mice(tmp, m = 5, maxit = 5, method = meth, seed = 123, printFlag = FALSE)
+    comp <- mice::complete(fit)[[var]]
+    df[[paste0(var, "_imp")]] <- as.integer(comp == "Yes")
+  } else {
+    # fallback: mode（众数）
+    mode_val <- names(sort(table(fac), decreasing = TRUE))[1]
+    fac[is.na(fac)] <- mode_val
+    df[[paste0(var, "_imp")]] <- as.integer(fac == "Yes")
+    message("ℹ ", var, ": fallback to mode imputation.")
+  }
+  df
+}
+
+# =========== Plots without legend / 无图例画图 ===========
+plot_density_methods <- function(df, var) {
+  variants <- c(var, paste0(var, c("_mean","_median","_mice")))
+  variants <- variants[variants %in% names(df)]
+  long <- df |>
+    dplyr::select(dplyr::all_of(variants)) |>
+    tidyr::pivot_longer(everything(), names_to = "method", values_to = "value") |>
+    dplyr::mutate(method = factor(method,
+      levels = variants,
+      labels = c("Original","Mean","Median","MICE")[seq_along(variants)]
+    ))
+  ggplot2::ggplot(long, ggplot2::aes(x = value, fill = method)) +
+    ggplot2::geom_density(alpha = 0.45) +
+    ggplot2::theme_minimal() +
+    ggplot2::labs(title = paste0("Density by method: ", var), x = var, y = "Density") +
+    ggplot2::theme(legend.position = "none")
+}
+
+```
+
+
+```{r choose-impute}
+# 优先 Age、BMI；否则自动挑选两个“有缺失的数值变量”
+pref <- c("Age","BMI")
+existing_pref <- pref[pref %in% names(df)]
+num_with_na <- names(df)[sapply(df, is.numeric) & sapply(df, \(x) any(is.na(x)))]
+fallback <- setdiff(num_with_na, existing_pref)
+target_vars <- unique(c(existing_pref, fallback))[1:min(2, length(unique(c(existing_pref, fallback))))]
+
+if (length(target_vars) == 0) stop("没有含缺失的数值变量。")
+
+cat("将对以下变量进行插补 / Variables to impute:\n  - ",
+    paste(target_vars, collapse = "\n  - "), "\n")
+
+mr_before <- missing_rate_tbl(df)
+mr_before
+
+df_imp <- impute_vars(df, target_vars)
+
+# 原始列的缺失率（不含新列）/ Missingness after (original cols only)
+mr_after <- missing_rate_tbl(df_imp %>% select(-ends_with("_mean"),
+                                               -ends_with("_median"),
+                                               -ends_with("_mice")))
+mr_after
+```
+
+
+## 5) 可视化对比 / Visualize
+```{r viz-compare,fig.width=7,fig.height=4}
+for (v in target_vars) print(plot_density_methods(df_imp, v))
+
+```
+
+
+Figure 1. age
+
+This variable is continuous.
+The density curves show the distribution of age before and after different imputation methods (mean, median, MICE).
+Since the missingness rate for age is very low (≈0.35%), the imputed distributions overlap almost perfectly with the original distribution.
+This indicates that the choice of imputation method has minimal impact on the overall age distribution.
+
+Figure 2. icu_admit_0no_1yes
+
+This variable is binary (0 = no ICU admission, 1 = ICU admission).
+When plotted as a density curve, most of the probability mass is concentrated at 0 with a small tail at 1.
+Because the variable is categorical, using mean or median imputation is not appropriate — these methods create artificial values between 0 and 1, which are not meaningful for binary outcomes.
+A more suitable approach would be mode imputation or logistic regression–based multiple imputation.
+
+## 6) Imputation & Export / 缺失填补与导出
+```{r impute-and-export}
+# --------- Helper(s) / 小工具 ----------
+# 判断是否为 0/1 二分类（数值型）/ check numeric 0/1 binary
+is_binary01 <- function(x) is.numeric(x) && all(na.omit(x) %in% c(0,1))
+
+# 众数函数（用于回退）/ simple mode function (fallback)
+mode_simple <- function(x) {
+  tab <- sort(table(x), decreasing = TRUE)
+  as.numeric(names(tab)[1])
+}
+
+# 建一个工作副本 / working copy
+df_final <- df
+
+# 1) Structural NA: days_MOI_to_OR 只打缺失标记，不插补
+#    Structural NA: do NOT impute, only add a missing flag
+if ("days_MOI_to_OR" %in% names(df_final)) {
+  df_final$days_MOI_to_OR_is_missing <- as.integer(is.na(df_final$days_MOI_to_OR))
+}
+
+# 2) 连续变量（低缺失）: age → 中位数插补（生成 age_imp）
+#    Continuous (low missing): median imputation
+if ("age" %in% names(df_final) && is.numeric(df_final$age)) {
+  df_final$age_imp <- ifelse(is.na(df_final$age),
+                             median(df_final$age, na.rm = TRUE),
+                             df_final$age)
+}
+
+# 3) 二分类 0/1 变量: 先尝试逻辑回归MICE，不足则回退众数
+#    Binary 0/1: try MICE-logistic; fallback to mode if info is insufficient
+bin_vars <- intersect(c("icu_admit_0no_1yes", "bp_monitored_0no_1yes"), names(df_final))
+for (v in bin_vars) {
+  x <- df_final[[v]]
+  # 预测变量框架：该变量 + 其他数值列 / predictors: target + other numeric cols
+  num_cols  <- names(df_final)[sapply(df_final, is.numeric)]
+  pred_cols <- unique(c(v, setdiff(num_cols, v)))
+  tmp <- df_final[, pred_cols, drop = FALSE]
+
+  can_mice <- is_binary01(x) && ncol(tmp) >= 2 && sum(!is.na(x)) >= 5
+  if (can_mice) {
+    # MICE 逻辑回归 / logistic regression imputation
+    suppressPackageStartupMessages(library(mice))
+    tmp[[v]] <- factor(tmp[[v]], levels = c(0,1), labels = c("No","Yes"))
+    meth <- mice::make.method(tmp); meth[names(meth) != v] <- ""; meth[v] <- "logreg"
+    set.seed(123)
+    fit <- mice::mice(tmp, m = 5, maxit = 5, method = meth, seed = 123, printFlag = FALSE)
+    comp <- mice::complete(fit)[[v]]
+    df_final[[paste0(v, "_imp")]] <- as.integer(comp == "Yes")
+  } else {
+    # 众数回退 / fallback to mode
+    df_final[[paste0(v, "_imp")]] <- {
+      if (is_binary01(x)) {
+        x_imp <- x
+        x_imp[is.na(x_imp)] <- mode_simple(x)
+        x_imp
+      } else {
+        # 若不是数值0/1，尝试字符/因子 0/1 → 数值化 / try to coerce 0/1
+        xx <- as.character(x)
+        ok <- na.omit(xx) %in% c("0","1")
+        if (length(ok) && all(ok)) {
+          x_num <- as.integer(xx)
+          x_num[is.na(x_num)] <- mode_simple(x_num)
+          x_num
+        } else {
+          warning(v, ": not treated as binary 0/1; left as-is.")
+          x
+        }
+      }
+    }
+  }
+}
+
+# 4) 中等缺失且为连续数值的变量示例：level_category（若为数值）
+#    Example of moderate-missing continuous: level_category (if numeric)
+if ("level_category" %in% names(df_final) && is.numeric(df_final$level_category)) {
+  miss_rate <- mean(is.na(df_final$level_category))
+  if (miss_rate >= 0.05 && miss_rate < 0.20) {
+    suppressPackageStartupMessages(library(mice))
+    set.seed(123)
+    fit <- mice::mice(df_final["level_category"], m = 5, maxit = 5,
+                      method = "pmm", seed = 123, printFlag = FALSE)
+    df_final$level_category_imp <- mice::complete(fit)$level_category
+  } else if (miss_rate > 0 && miss_rate < 0.05) {
+    df_final$level_category_imp <- ifelse(is.na(df_final$level_category),
+                                          stats::median(df_final$level_category, na.rm = TRUE),
+                                          df_final$level_category)
+  }
+}
+
+# --- 导出（CSV，少依赖；如果一定要Excel改用 writexl::write_xlsx） ---
+# --- Export as CSV (fewer dependencies; use writexl for .xlsx if you prefer) ---
+readr::write_csv(df_final, "clean_data_for_imputation_imputed.csv")
+cat("Saved: clean_data_for_imputation_imputed.csv\n")
+```
+
+
+## 7) Compare original vs. imputed / 原始表与填补表对比
+```{r compare-original-vs-imputed}
+# 需要对比的变量及其“填补后”的列名映射
+# Mapping of original -> imputed columns to compare
+compare_map <- tibble::tribble(
+  ~original,                 ~imputed,                           ~method,
+  "age",                     "age_imp",                          "median",
+  "icu_admit_0no_1yes",      "icu_admit_0no_1yes_imp",           "MICE logreg or mode",
+  "bp_monitored_0no_1yes",   "bp_monitored_0no_1yes_imp",        "MICE logreg or mode",
+  "level_category",          "level_category_imp",               "MICE PMM or median"
+) %>%
+  dplyr::filter(original %in% names(df) & imputed %in% names(df_final))
+
+# 1) 缺失计数对比 / Missing counts before vs after
+missing_compare <- compare_map %>%
+  dplyr::mutate(
+    missing_before = sapply(original, function(v) sum(is.na(df[[v]]))),
+    missing_after  = sapply(imputed,  function(v) sum(is.na(df_final[[v]])))
+  ) %>%
+  dplyr::arrange(dplyr::desc(missing_before))
+
+missing_compare
+
+# 2) 样本分布对比（连续用均值/中位数；二值用比例）
+#    Distribution summary (mean/median for continuous; proportion for binary)
+dist_compare <- purrr::map_dfr(seq_len(nrow(compare_map)), function(i) {
+  ori <- compare_map$original[i]; imp <- compare_map$imputed[i]
+  x  <- df[[ori]]; y <- df_final[[imp]]
+  if (is_binary01(y)) {
+    tibble::tibble(
+      variable = ori, method = compare_map$method[i],
+      type = "binary",
+      p1_before = mean(x == 1, na.rm = TRUE),
+      p1_after  = mean(y == 1, na.rm = TRUE)
+    )
+  } else {
+    tibble::tibble(
+      variable = ori, method = compare_map$method[i],
+      type = "continuous",
+      mean_before = mean(x, na.rm = TRUE),
+      mean_after  = mean(y, na.rm = TRUE),
+      median_before = stats::median(x, na.rm = TRUE),
+      median_after  = stats::median(y, na.rm = TRUE)
+    )
+  }
+})
+
+dist_compare
+
+# 3) 快速抽样行，直观看差异 / Quick peek of values before vs after
+peek_cols <- unique(c(compare_map$original, compare_map$imputed,
+                      "days_MOI_to_OR", "days_MOI_to_OR_is_missing"))
+head(dplyr::select(df_final, dplyr::any_of(peek_cols)), 10)
+```

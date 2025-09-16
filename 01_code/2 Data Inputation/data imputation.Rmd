@@ -1,0 +1,226 @@
+---
+title: "Imputation"
+author: "Xinrui Chen"
+output: 
+  html_document:
+    theme: readable
+    toc_float: true
+    toc: yes
+    toc_depth: 5
+    code_folding: show
+editor_options: 
+  chunk_output_type: inline
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(cache=TRUE, tidy=FALSE,error=FALSE, message=FALSE, warning=FALSE, tidy.opts=list(width.cutoff=60))
+```
+
+```{r}
+library(tidyverse)
+library(class) 
+library(ggplot2) 
+library(dplyr)
+library(readxl)
+library(ISLR)
+```
+
+
+
+```{r}
+#setwd("C:/Users/xinrui/Desktop/classes/capstone/603")
+dat<-read_xlsx("clean_data_for_imputation.xlsx") 
+```
+
+```{r}
+# remove study id column
+dat1<-dat[,c("private_insurance_0no_1yes","age","male","icu_admit_0no_1yes", "mechanism_of_injury","outside_hospital","days_injury_to_moi","level_category",
+           "ASIA_admission","xray_binary","ct_binary","mri_binary","days_MOI_to_OR",
+            "bp_monitored_0no_1yes",
+            "surgery_binary","asia_improve","asia_improve_two_grades","alive0_dead1")]
+```
+
+
+
+## Missing imputation
+
+```{r}
+dat2<-dat1
+fct_var<-c("private_insurance_0no_1yes","male","icu_admit_0no_1yes",
+            "mechanism_of_injury","outside_hospital","level_category",
+           "ASIA_admission","xray_binary","ct_binary","mri_binary","bp_monitored_0no_1yes", "surgery_binary","asia_improve","asia_improve_two_grades","alive0_dead1")
+dat2[,fct_var]<-lapply(dat2[,fct_var], as.factor)
+str(dat2)
+```
+
+
+
+### age
+
+
+```{r}
+# return a test data, in which the interested column has NA while all other columns not include NA
+completeFun <- function(data, desiredCols) {
+  misvec <- !complete.cases(data[, desiredCols])
+  mis <- data[misvec, ]
+  return(mis[, colSums(is.na(mis)) == 0]) 
+}
+# a. For observations that are totally complete: all variables.
+# b. For observations that are missing a value for age: all variables except age.
+
+new.incom.age=completeFun(dat2,"age")
+colnames(new.incom.age)
+```
+
+```{r}
+new.incom.age=new.incom.age[,c("icu_admit_0no_1yes","mechanism_of_injury","level_category","ASIA_admission","bp_monitored_0no_1yes","surgery_binary","asia_improve","asia_improve_two_grades","alive0_dead1")]
+new.com.age=dat2[complete.cases(dat2[,c(colnames(new.incom.age),"age")]),c(colnames(new.incom.age),"age")]
+```
+
+
+```{r}
+library(kknn) # Use the √n Nearest Neighbor rule
+#a. Manhattan distance.
+new.manhattan.age = kknn(age ~ ., new.com.age, 
+                              new.incom.age, k = sqrt(nrow(new.incom.age)+nrow(new.com.age)), distance = 1)
+fit1<-c(new.com.age$age,fitted(new.manhattan.age))
+#b. Euclidean distance.
+new.euclidean.age = kknn(age ~ ., new.com.age, 
+                              new.incom.age, k = sqrt(nrow(new.incom.age)+nrow(new.com.age)), distance = 2)
+fit2=c(new.com.age$age,fitted(new.euclidean.age))
+#c. Minkowski distance with p = 10 .
+new.minkowski.age=kknn(age ~ ., new.com.age, 
+                            new.incom.age, k = sqrt(nrow(new.incom.age)+nrow(new.com.age)), distance = 10)
+fit3=c(new.com.age$age,fitted(new.minkowski.age))
+
+```
+
+### icu_admit_0no_1yes
+
+```{r}
+new.incom.icu=completeFun(dat2,"icu_admit_0no_1yes")
+colnames(new.incom.icu)
+```
+
+```{r}
+new.incom.icu=new.incom.icu[,c("private_insurance_0no_1yes","age","male","mechanism_of_injury","days_injury_to_moi","ASIA_admission","surgery_binary","asia_improve","asia_improve_two_grades","alive0_dead1")]
+new.com.icu=dat2[complete.cases(dat2[,c(colnames(new.incom.icu),"icu_admit_0no_1yes")]),c(colnames(new.incom.icu),"icu_admit_0no_1yes")]
+```
+
+
+```{r}
+#a. Manhattan distance.
+new.manhattan.icu = kknn(icu_admit_0no_1yes ~ ., new.com.icu, 
+                              new.incom.icu, k = sqrt(nrow(new.incom.icu)+nrow(new.com.icu)), distance = 1)
+fitted(new.manhattan.icu)
+#b. Euclidean distance.
+new.euclidean.icu = kknn(icu_admit_0no_1yes ~ ., new.com.icu, 
+                              new.incom.icu, k = sqrt(nrow(new.incom.icu)+nrow(new.com.icu)), distance = 2)
+fitted(new.euclidean.icu)
+#c. Minkowski distance with p = 10 .
+new.minkowski.icu=kknn(icu_admit_0no_1yes ~ ., new.com.icu, 
+                            new.incom.icu, k = sqrt(nrow(new.incom.icu)+nrow(new.com.icu)), distance = 10)
+fitted(new.minkowski.icu)
+```
+
+### level_category
+
+```{r}
+new.incom.in=completeFun(dat2,"level_category")
+colnames(new.incom.in)
+```
+
+
+```{r}
+new.incom.in=new.incom.in[,c("age","male","mechanism_of_injury","outside_hospital","days_injury_to_moi","ASIA_admission","xray_binary","ct_binary","mri_binary","bp_monitored_0no_1yes","surgery_binary","alive0_dead1")]
+new.com.in=dat2[complete.cases(dat2[,c(colnames(new.incom.in),"level_category")]),c(colnames(new.incom.in),"level_category")]
+```
+
+```{r}
+new.euclidean.in = kknn(level_category ~ ., new.com.in, 
+                              new.incom.in, k = sqrt(nrow(new.incom.in)+nrow(new.com.in)), distance = 2)
+```
+
+```{r}
+fitted(new.euclidean.in)
+```
+
+
+
+
+### bp_monitored_0no_1yes
+
+```{r}
+new.incom.bp=completeFun(dat2,"bp_monitored_0no_1yes")
+colnames(new.incom.bp)
+```
+
+```{r}
+new.incom.bp=new.incom.bp[,-1]
+new.com.bp=dat2[complete.cases(dat2[,c(colnames(new.incom.bp),"bp_monitored_0no_1yes")]),c(colnames(new.incom.bp),"bp_monitored_0no_1yes")]
+```
+
+
+```{r}
+#a. Manhattan distance.
+new.manhattan.bp = kknn(bp_monitored_0no_1yes ~ ., new.com.bp, 
+                              new.incom.bp, k = sqrt(nrow(new.incom.bp)+nrow(new.com.bp)), distance = 1)
+fitted(new.manhattan.bp)
+#b. Euclidean distance.
+new.euclidean.bp = kknn(bp_monitored_0no_1yes ~ ., new.com.bp, 
+                              new.incom.bp, k = sqrt(nrow(new.incom.bp)+nrow(new.com.bp)), distance = 2)
+fitted(new.euclidean.bp)
+#c. Minkowski distance with p = 10 .
+new.minkowski.bp=kknn(bp_monitored_0no_1yes ~ ., new.com.bp, 
+                            new.incom.bp, k = sqrt(nrow(new.incom.bp)+nrow(new.com.bp)), distance = 10)
+fitted(new.minkowski.bp)
+```
+
+### days_MOI_to_OR 
+
+```{r}
+dat2_ <- dat2[dat2$surgery_binary == 1,]
+new.incom.s=completeFun(dat2_,"days_MOI_to_OR")
+colnames(new.incom.s)
+```
+
+```{r}
+new.com.s=dat2_[complete.cases(dat2_[,c(colnames(new.incom.s),"days_MOI_to_OR")]),c(colnames(new.incom.s),"days_MOI_to_OR")]
+```
+
+
+```{r}
+#a. Manhattan distance.
+new.manhattan.s = kknn(days_MOI_to_OR ~ ., new.com.s, 
+                              new.incom.s, k = sqrt(nrow(new.incom.s)+nrow(new.com.s)), distance = 1)
+fitted(new.manhattan.s)
+#b. Euclidean distance.
+new.euclidean.s = kknn(days_MOI_to_OR ~ ., new.com.s, 
+                              new.incom.s, k = sqrt(nrow(new.incom.s)+nrow(new.com.s)), distance = 2)
+fitted(new.euclidean.s)
+#c. Minkowski distance with p = 10 .
+new.minkowski.s=kknn(days_MOI_to_OR ~ ., new.com.s, 
+                            new.incom.s, k = sqrt(nrow(new.incom.s)+nrow(new.com.s)), distance = 10)
+fitted(new.minkowski.s)
+```
+
+### impute all NAs
+
+```{r}
+list<-c("thoracic", "cervico",  "thoracic", "cervico",  "thoracic", "thoracic", "cervico",  "thoracic","thoracic", "thoracic", "thoracic", "cervico",  "thoracic")
+dat2[!complete.cases(dat2[, "age"]),"age"]<-fitted(new.euclidean.age)
+dat2[!complete.cases(dat2[, "icu_admit_0no_1yes"]),"icu_admit_0no_1yes"]<-0
+dat2[!complete.cases(dat2[, "level_category"]),"level_category"]<-list
+dat2[!complete.cases(dat2[, "bp_monitored_0no_1yes"]),"bp_monitored_0no_1yes"]<-0
+dat2[dat2$surgery_binary == "0", "days_MOI_to_OR"] <- -99
+dat2[!complete.cases(dat2[, "days_MOI_to_OR"]),"days_MOI_to_OR"]<-44
+```
+
+
+
+```{r}
+write.csv(dat2,"data_after_imputation.csv", row.names = FALSE)
+```
+
+
+

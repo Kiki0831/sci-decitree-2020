@@ -1,0 +1,78 @@
+---
+title: "Descriptive Table"
+author: "Yueqi Feng"
+date: "6/1/2020"
+output: html_document
+
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+```
+
+```{r message = FALSE, warning = FALSE}
+library(readxl)
+# library("xlsx") # output excel
+library(tidyverse)
+library(roperators) # Not in
+library(gridExtra) # multiple ggplot objects
+library(compareGroups) # table
+library(kableExtra)
+library(Table1)
+library(knitr)
+
+dat1 <- read.csv("Data_with_combined_levels.csv")
+dat1 <- dat1[,-1]
+# dat1 %>% dim() # 282 20
+# names(dat1) 
+
+
+
+dat1 <- dat1[, -7]  #remove "ICU.Admission"
+# dim(dat1) # 282 19
+
+```
+
+```{r message = FALSE, warning = FALSE}
+# extract "ASIA addmission# with original levels
+original <- read.csv("Data_with_original_levels.csv")
+original$ASIA_admission = as.factor(original$ASIA_admission)
+library(plyr)
+original$ASIA_admission = revalue(original$ASIA_admission, c("1"="A", "2"="B", "3"="C", "4"="D", "5"="E"))
+
+# add this column into the dataset
+dat1 = cbind(dat1[,1:10], original$ASIA_admission, dat1[,11:19])
+names(dat1)[11] = "ASIA.admission (with 5 levels)"
+dat1$Mechanism.of.Injury = ifelse(dat1$Mechanism.of.Injury == "MVA/Motorcycle",
+                                  "MVA/Motorcycle", "other")
+## dat1$Mechanism.of.Injury
+```
+
+### Frequency table (continuous variables)
+```{r, results= 'asis', warning=FALSE, message=FALSE}
+# Frequency table (continuous variables)
+# con <- c("Age", "Days.from.injury.to.MOI")
+# cat <- colnames(dat1[, colnames(dat1) %ni% c(con, "Study.ID", "Days.from.MOI.to.OR")])
+# make.table(dat          = dat1,
+#            cont.varlist = con,
+#            pname = FALSE,
+#            output       = "html")
+dat2 <- 
+dat1 %>% 
+  filter(dat1$Surgery == "yes" & !is.na(dat1$`Days.from.injury.to.MOI`))
+
+dat2$`Days from MOI to OR (only if the patient had surgery)` = dat2$`Days.from.injury.to.MOI`
+
+require(table1)
+table1( ~ Age + Days.from.injury.to.MOI, data = dat1)
+table1( ~ `Days from MOI to OR (only if the patient had surgery)`, data = dat2)
+dat2$Days.from.injury.to.MOI %>% quantile
+```
+
+### Frequency table (categorical variables)
+```{r}
+table1( ~ Insurance + Sex + Mechanism.of.Injury + Outside.hospital + Injury.level + 
+          ASIA.admission + `ASIA.admission (with 5 levels)` + Xray + CT + 
+          MRI + Surgery + BP.monitoring + Asia.improve + Asia.improved.by.2.levels +
+          Mortality + Physiotherapy, data = dat1)
+```

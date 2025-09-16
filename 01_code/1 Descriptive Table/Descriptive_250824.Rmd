@@ -1,0 +1,94 @@
+---
+title: "Descriptive Table"
+author: "Yueqi Feng"
+date: "24/08/2025"
+output:
+  html_document: default
+---
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+
+# 一次性安装/加载所需包（去掉 roperators / compareGroups，修正 table1 大小写）
+pkgs <- c("readxl", "tidyverse", "gridExtra", "kableExtra", "table1", "knitr")
+to_install <- setdiff(pkgs, rownames(installed.packages()))
+if (length(to_install)) install.packages(to_install, dependencies = TRUE)
+invisible(lapply(pkgs, require, character.only = TRUE))
+
+# 自定义 not-in 操作符（如果你想用）
+`%ni%` <- Negate(`%in%`)
+```
+
+```{r data, message=FALSE,warning=FALSE}
+# 读入与基本清洗
+dat1 <- read.csv("Data_with_combined_levels.csv")
+dat1 <- dat1[, -1, drop = FALSE]            # 去掉第一列（若是索引列）
+dat1 <- dplyr::select(dat1, -ICU.Admission) # 去掉 ICU.Admission 列（你注释里就是要移除它）
+
+# 读取原始分级并恢复 ASIA admission 的原始 level
+original <- read.csv("Data_with_original_levels.csv")
+
+# 用 recode 替代 plyr::revalue，避免 plyr/dplyr 冲突
+original$ASIA_admission <- as.factor(original$ASIA_admission)
+asia_map <- c("1"="A","2"="B","3"="C","4"="D","5"="E")
+original$ASIA_admission_5 <- dplyr::recode(as.character(original$ASIA_admission), !!!asia_map)
+
+# 合并到 dat1（按列位置与你之前一致：在第10列后插入）
+dat1 <- cbind(dat1[, 1:10], ASIA.admission = original$ASIA_admission_5, dat1[, 11:19])
+
+# 机制二分类（保留你的逻辑）
+dat1$Mechanism.of.Injury <- ifelse(dat1$Mechanism.of.Injury == "MVA/Motorcycle",
+                                   "MVA/Motorcycle", "other")
+```
+
+```{r check, message=FALSE,warning=FALSE}
+# —— 放在出错那行（filter）之前 ——
+
+# 1) 诊断：看看是否真有重复（包括带空格、不可见字符）
+cat("anyDuplicated(names(dat1)) = ", anyDuplicated(names(dat1)), "\n")
+cat(paste0(seq_along(names(dat1)), ": '", names(dat1), "'"), sep = "\n")
+
+# 2) 统一清洗列名：去首尾空格 + 生成唯一名
+names(dat1) <- make.unique(trimws(names(dat1)), sep = "__dup")
+
+# （可选）再确认一下
+stopifnot(!anyDuplicated(names(dat1)))
+
+# 3) 现在再跑 filter（加 .data 以避免歧义）
+dat2 <- dat1 %>%
+  dplyr::filter(.data$Surgery == "yes" & !is.na(.data$Days.from.injury.to.MOI))
+
+# 4) 你后面的代码继续
+dat2$`Days from MOI to OR (only if the patient had surgery)` <- dat2$Days.from.injury.to.MOI
+```
+
+```{r cont-tables, results='asis',warning=FALSE,message=FALSE}
+# 连续变量：仅手术患者的“MOI 到 OR 天数”
+dat2 <- dat1 %>%
+  filter(Surgery == "yes" & !is.na(Days.from.injury.to.MOI))
+
+# 为了展示，你之前创建了一个带长列名的新列；用反引号可安全赋值
+dat2$`Days from MOI to OR (only if the patient had surgery)` <- dat2$Days.from.injury.to.MOI
+
+# 用 table1 生成连续变量概览（示例）
+library(table1)
+table1(~ Age + Days.from.injury.to.MOI, data = dat1)
+
+# 仅手术患者的这列的分位数（示例统计）
+stats_quant <- quantile(dat2$Days.from.injury.to.MOI, na.rm = TRUE)
+knitr::kable(as.data.frame(stats_quant), col.names = c("Quantile", "Value"))
+
+```
+
+```{r cat-tables}
+# 分类变量频数表：用 table1 一次性出“基线特征表”
+# 选择一些常用变量（你可按需增减）
+table1(
+  ~ Insurance + Sex + Mechanism.of.Injury + Outside.hospital + Injury.level +
+    ASIA.admission + Xray + CT + MRI + Surgery + BP.monitoring +
+    Asia.improve + Asia.improved.by.2.levels + Mortality + Physiotherapy
+  | factor(1),  # 不分组时用一个恒定分组；如果你有分组变量，替换这里即可
+  data = dat1
+)
+
+```
+
